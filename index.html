@@ -1,0 +1,811 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import { 
+  PieChart, Pie, Cell, ResponsiveContainer, Tooltip as RechartsTooltip,
+  AreaChart, Area, XAxis, YAxis
+} from 'recharts';
+import { 
+  TrendingUp, Plus, Settings, DollarSign, Home, Bitcoin,
+  ChevronRight, X, CreditCard, Globe, Loader2, 
+  ChevronDown, ChevronUp, BarChart3, Check, Eye, EyeOff, LogIn, User
+} from 'lucide-react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken,
+  GoogleAuthProvider, signInWithPopup, signOut
+} from 'firebase/auth';
+import { 
+  getFirestore, collection, doc, setDoc, onSnapshot, 
+  deleteDoc, addDoc, serverTimestamp, query, orderBy 
+} from 'firebase/firestore';
+
+// --- Firebase Init ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+// --- Constants & Config ---
+const EXCHANGE_RATE_USD_TWD = 32.5;
+
+const STOCK_NAME_MAP = {
+  '006208.TW': '富邦台50',
+  '0050.TW': '元大台灣50',
+  '2330.TW': '台積電',
+  '00878.TW': '國泰永續高股息',
+  '0056.TW': '元大高股息',
+  '2317.TW': '鴻海',
+  '2454.TW': '聯發科',
+  '2603.TW': '長榮',
+  'TSLA': 'Tesla',
+  'AAPL': 'Apple',
+  'NVDA': 'NVIDIA',
+  'MSFT': 'Microsoft',
+  'GOOGL': 'Alphabet',
+  'AMZN': 'Amazon',
+  'BTC-USD': 'Bitcoin',
+  'ETH-USD': 'Ethereum'
+};
+
+const THEMES = [
+  { id: 'yellow', name: '經典黃', hex: '#F5C518', text: 'text-black' },
+  { id: 'blue',   name: '科技藍', hex: '#2563EB', text: 'text-white' },
+  { id: 'black',  name: '極簡黑', hex: '#111827', text: 'text-white' },
+  { id: 'green',  name: '財富綠', hex: '#10B981', text: 'text-white' },
+  { id: 'orange', name: '活力橘', hex: '#F97316', text: 'text-white' },
+];
+
+const ASSET_TYPES = [
+  { id: 'cash', name: '現金', icon: DollarSign, color: '#10B981', isInvestment: false },
+  { id: 'stock_tw', name: '台股', icon: TrendingUp, color: '#F59E0B', isInvestment: true, currency: 'TWD', suffix: '股' },
+  { id: 'stock_us', name: '美股', icon: Globe, color: '#3B82F6', isInvestment: true, currency: 'USD', suffix: '股' },
+  { id: 'crypto', name: '加密貨幣', icon: Bitcoin, color: '#8B5CF6', isInvestment: true, currency: 'USD', suffix: '顆' },
+  { id: 'property', name: '房產', icon: Home, color: '#6366F1', isInvestment: false },
+  { id: 'liability', name: '負債', icon: CreditCard, color: '#EF4444', isInvestment: false },
+];
+
+const formatCurrency = (amount) => {
+  return new Intl.NumberFormat('zh-TW', {
+    style: 'decimal',
+    maximumFractionDigits: 0,
+  }).format(amount);
+};
+
+const formatDate = (timestamp) => {
+  if (!timestamp) return '';
+  const date = timestamp.toDate ? timestamp.toDate() : new Date(timestamp);
+  return `${date.getMonth() + 1}/${date.getDate()}`;
+};
+
+const formatFullDate = (timestamp) => {
+  if (!timestamp) return '';
+  const date = timestamp.toDate ? timestamp.toDate() : new Date(timestamp);
+  return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()} ${date.getHours().toString().padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}`;
+};
+
+// --- API Helper ---
+const fetchStockData = async (symbol, type) => {
+  let ySymbol = symbol.toUpperCase().trim();
+  if (type === 'stock_tw' && /^\d+$/.test(ySymbol)) {
+    ySymbol = `${ySymbol}.TW`; 
+  } else if (type === 'crypto' && !ySymbol.includes('-')) {
+    ySymbol = `${ySymbol}-USD`;
+  }
+
+  const mappedName = STOCK_NAME_MAP[ySymbol] || STOCK_NAME_MAP[symbol.toUpperCase()];
+  const targetUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${ySymbol}?interval=1d&range=1d`;
+  const proxyUrl = `https://corsproxy.io/?${encodeURIComponent(targetUrl)}`;
+
+  try {
+    const response = await fetch(proxyUrl);
+    if (!response.ok) throw new Error('API Error');
+    const data = await response.json();
+    const result = data.chart.result[0];
+    const price = result.meta.regularMarketPrice || result.meta.previousClose || 0;
+    return { success: true, price, symbol: ySymbol, name: mappedName };
+  } catch (error) {
+    if (type === 'stock_tw' && ySymbol.endsWith('.TW')) {
+       return fetchStockData(symbol.replace('.TW', '.TWO'), type);
+    }
+    return { success: false, name: mappedName };
+  }
+};
+
+// --- Custom Tooltip ---
+const CustomChartTooltip = ({ active, payload, label, isPrivacyHidden }) => {
+  if (active && payload && payload.length) {
+    return (
+      <div className="bg-gray-900/90 backdrop-blur-md text-white p-3 rounded-xl shadow-2xl border border-white/10 min-w-[140px]">
+        <p className="text-gray-400 text-xs font-bold mb-1 uppercase tracking-wider">{label}</p>
+        <p className="text-xl font-black tracking-tight">
+          NT$ {isPrivacyHidden ? '****' : formatCurrency(payload[0].value)}
+        </p>
+      </div>
+    );
+  }
+  return null;
+};
+
+// --- Components ---
+const LoadingScreen = () => (
+  <div className="flex flex-col items-center justify-center h-screen bg-[#F2F2F7] text-gray-500">
+    <Loader2 className="animate-spin h-10 w-10 text-black mb-4" />
+    <p className="font-medium tracking-wide text-xs uppercase">Loading Assets</p>
+  </div>
+);
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [assets, setAssets] = useState([]);
+  const [history, setHistory] = useState([]);
+  const [loading, setLoading] = useState(true);
+  
+  // UI States
+  const [isModalOpen, setIsModalOpen] = useState(false);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [selectedAsset, setSelectedAsset] = useState(null);
+  const [chartMode, setChartMode] = useState('trend'); 
+  const [isChartExpanded, setIsChartExpanded] = useState(false); 
+  const [collapsedCategories, setCollapsedCategories] = useState([]);
+  
+  // *** Privacy State ***
+  const [isPrivacyHidden, setIsPrivacyHidden] = useState(false);
+
+  // Theme State
+  const [theme, setTheme] = useState(THEMES[0]); 
+
+  // Auth & Sync
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (e) { console.error(e); }
+    };
+    initAuth();
+    onAuthStateChanged(auth, (u) => {
+      setUser(u);
+      setLoading(false);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    const unsubAssets = onSnapshot(collection(db, 'artifacts', appId, 'users', user.uid, 'assets'), (snap) => {
+      setAssets(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    });
+    const qHistory = query(collection(db, 'artifacts', appId, 'users', user.uid, 'history'), orderBy('timestamp', 'asc'));
+    const unsubHistory = onSnapshot(qHistory, (snap) => {
+      setHistory(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+    });
+    return () => { unsubAssets(); unsubHistory(); };
+  }, [user]);
+
+  // Calculations
+  const netWorth = useMemo(() => {
+    return assets.reduce((acc, curr) => {
+      const val = parseFloat(curr.totalValueTWD || 0);
+      return curr.type === 'liability' ? acc - val : acc + val;
+    }, 0);
+  }, [assets]);
+
+  const pieData = useMemo(() => {
+    const data = {};
+    assets.forEach(a => {
+      if (a.type !== 'liability') {
+        data[a.type] = (data[a.type] || 0) + parseFloat(a.totalValueTWD || 0);
+      }
+    });
+    return Object.keys(data).map(key => ({
+      name: ASSET_TYPES.find(c => c.id === key)?.name || key,
+      value: data[key],
+      color: ASSET_TYPES.find(c => c.id === key)?.color || '#999'
+    })).filter(d => d.value > 0);
+  }, [assets]);
+
+  const trendData = useMemo(() => {
+    return history.map(h => ({
+      date: formatFullDate(h.timestamp),
+      displayDate: formatDate(h.timestamp),
+      value: h.netWorth
+    }));
+  }, [history]);
+
+  // Helper for Displaying Money
+  const displayMoney = (amount) => {
+    return isPrivacyHidden ? '****' : formatCurrency(amount);
+  };
+
+  // Actions
+  const handleGoogleLogin = async () => {
+    const provider = new GoogleAuthProvider();
+    try {
+      await signInWithPopup(auth, provider);
+      setIsSettingsOpen(false);
+      alert("登入成功！");
+    } catch (error) {
+      console.error(error);
+      alert("注意：在預覽環境中，Google 登入功能通常會受限。若您下載此 App 並設定自己的 Firebase Console，此功能即可正常運作。目前請繼續使用匿名帳戶測試。");
+    }
+  };
+
+  const recordHistory = async (val) => {
+    if (!user) return;
+    await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'history'), {
+      netWorth: val,
+      timestamp: serverTimestamp()
+    });
+  };
+
+  const handleSave = async (data) => {
+    if (!user) return;
+    const assetData = { ...data, totalValueTWD: parseFloat(data.totalValueTWD), updatedAt: serverTimestamp() };
+    
+    if (data.id) {
+      await setDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'assets', data.id), assetData, { merge: true });
+    } else {
+      const ref = await addDoc(collection(db, 'artifacts', appId, 'users', user.uid, 'assets'), { ...assetData, createdAt: serverTimestamp() });
+      data.id = ref.id;
+    }
+
+    let projected = 0;
+    assets.forEach(a => {
+      if (a.id !== data.id) {
+         const val = parseFloat(a.totalValueTWD || 0);
+         projected += (a.type === 'liability' ? -val : val);
+      }
+    });
+    projected += (assetData.type === 'liability' ? -assetData.totalValueTWD : assetData.totalValueTWD);
+    await recordHistory(projected);
+
+    setIsModalOpen(false);
+    setSelectedAsset(null);
+  };
+
+  const handleDelete = async (id) => {
+    if (!user || !confirm('確定刪除？')) return;
+    const target = assets.find(a => a.id === id);
+    let projected = netWorth;
+    if (target) {
+      const val = parseFloat(target.totalValueTWD || 0);
+      projected -= (target.type === 'liability' ? -val : val);
+    }
+    await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'assets', id));
+    await recordHistory(projected);
+    setIsModalOpen(false);
+    setSelectedAsset(null);
+  };
+
+  const toggleCategory = (typeId) => {
+    setCollapsedCategories(prev => {
+      if (prev.includes(typeId)) return prev.filter(id => id !== typeId);
+      return [...prev, typeId];
+    });
+  };
+
+  if (loading) return <LoadingScreen />;
+
+  return (
+    <div className="min-h-screen bg-[#F2F2F7] text-gray-900 font-sans pb-32 transition-colors duration-500">
+      
+      {/* --- HEADER --- */}
+      <div className="bg-white pt-8 pb-4 px-6 rounded-b-[32px] shadow-sm relative z-10 transition-all duration-300">
+        
+        {/* Top Controls */}
+        <div className="absolute top-8 right-6 flex items-center gap-3">
+          {/* Privacy Toggle */}
+          <button 
+            onClick={() => setIsPrivacyHidden(!isPrivacyHidden)}
+            className="p-2 rounded-full hover:bg-gray-100 transition-colors text-gray-400 hover:text-gray-900"
+          >
+            {isPrivacyHidden ? <EyeOff className="w-5 h-5" /> : <Eye className="w-5 h-5" />}
+          </button>
+
+          {/* Settings */}
+          <button 
+            onClick={() => setIsSettingsOpen(true)}
+            className="p-2 rounded-full hover:bg-gray-100 transition-colors text-gray-400 hover:text-gray-900"
+          >
+            <Settings className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Net Worth Display */}
+        <div className="flex flex-col mb-4">
+          <span className="font-bold tracking-widest text-[10px] uppercase mb-0.5 transition-colors" style={{ color: '#9CA3AF' }}>
+            我的淨資產
+          </span>
+          <div className="flex items-baseline gap-1.5 min-h-[48px]">
+            <span className="text-xl font-bold transition-colors" style={{ color: theme.hex }}>
+              NT$
+            </span>
+            <h1 className="text-4xl font-black tracking-tight text-black transition-all">
+              {displayMoney(netWorth)}
+            </h1>
+          </div>
+        </div>
+
+        {/* Chart Section Toggle */}
+        <div className="bg-white rounded-2xl border border-gray-100 overflow-hidden shadow-sm transition-all duration-300">
+           <button 
+             onClick={() => setIsChartExpanded(!isChartExpanded)}
+             className="w-full flex justify-between items-center px-4 py-3 hover:bg-gray-50 transition-colors"
+           >
+             <div className="flex items-center gap-2">
+               <div className="p-1 rounded-full transition-colors" style={{ backgroundColor: theme.hex }}>
+                 <BarChart3 className={`w-3 h-3 ${theme.text === 'text-black' ? 'text-black' : 'text-white'}`} />
+               </div>
+               <span className="font-bold text-xs text-gray-500">資產分析</span>
+             </div>
+             {isChartExpanded ? <ChevronUp className="w-4 h-4 text-gray-300" /> : <ChevronDown className="w-4 h-4 text-gray-300" />}
+           </button>
+
+           {isChartExpanded && (
+             <div className="px-0 pb-4 pt-0 animate-in slide-in-from-top-2 fade-in">
+               <div className="flex gap-2 mb-3 justify-center px-4">
+                 <button 
+                   onClick={() => setChartMode('trend')}
+                   className={`text-[10px] font-bold px-3 py-1.5 rounded-full transition-all border ${chartMode === 'trend' ? `${theme.text} shadow-sm border-transparent` : 'bg-white text-gray-400 border-gray-100'}`}
+                   style={chartMode === 'trend' ? { backgroundColor: theme.hex } : {}}
+                 >
+                   走勢圖
+                 </button>
+                 <button 
+                   onClick={() => setChartMode('pie')}
+                   className={`text-[10px] font-bold px-3 py-1.5 rounded-full transition-all border ${chartMode === 'pie' ? `${theme.text} shadow-sm border-transparent` : 'bg-white text-gray-400 border-gray-100'}`}
+                   style={chartMode === 'pie' ? { backgroundColor: theme.hex } : {}}
+                 >
+                   圓餅圖
+                 </button>
+               </div>
+               
+               <div className="h-40 w-full">
+                 <ResponsiveContainer width="100%" height="100%">
+                   {chartMode === 'pie' ? (
+                     assets.length > 0 ? (
+                       <PieChart>
+                         <Pie
+                           data={pieData}
+                           cx="50%" cy="50%" innerRadius={35} outerRadius={55}
+                           paddingAngle={5} dataKey="value" stroke="none"
+                         >
+                           {pieData.map((e, i) => <Cell key={i} fill={e.color} />)}
+                         </Pie>
+                         <RechartsTooltip content={<CustomChartTooltip isPrivacyHidden={isPrivacyHidden} />} />
+                       </PieChart>
+                     ) : <div className="flex items-center justify-center h-full text-gray-400 font-bold text-xs">無數據</div>
+                   ) : (
+                     history.length > 0 ? (
+                       <AreaChart data={trendData} margin={{ top: 5, right: 0, left: 0, bottom: 0 }}>
+                         <defs>
+                           <linearGradient id="chartGradient" x1="0" y1="0" x2="0" y2="1">
+                             <stop offset="5%" stopColor={theme.hex} stopOpacity={0.3}/>
+                             <stop offset="95%" stopColor={theme.hex} stopOpacity={0}/>
+                           </linearGradient>
+                         </defs>
+                         <XAxis dataKey="date" hide />
+                         <YAxis hide domain={['auto', 'auto']} />
+                         <RechartsTooltip content={<CustomChartTooltip isPrivacyHidden={isPrivacyHidden} />} cursor={{ stroke: '#e5e7eb', strokeWidth: 1 }} />
+                         <Area 
+                           type="monotone" 
+                           dataKey="value" 
+                           stroke={theme.hex} 
+                           strokeWidth={2} 
+                           fill="url(#chartGradient)" 
+                           animationDuration={1500}
+                         />
+                       </AreaChart>
+                     ) : <div className="flex items-center justify-center h-full text-gray-400 font-bold text-xs">無紀錄</div>
+                   )}
+                 </ResponsiveContainer>
+               </div>
+             </div>
+           )}
+        </div>
+      </div>
+
+      {/* --- ASSET LIST --- */}
+      <div className="px-6 py-6 space-y-6">
+        {assets.length === 0 && (
+           <div className="text-center py-8 opacity-60">
+             <div className="w-12 h-12 bg-white rounded-full flex items-center justify-center mx-auto mb-2 shadow-sm text-gray-300">
+               <Plus className="w-6 h-6" />
+             </div>
+             <p className="text-gray-400 text-xs font-bold">點擊右下角新增</p>
+           </div>
+        )}
+
+        {ASSET_TYPES.map(type => {
+          const typeAssets = assets.filter(a => a.type === type.id);
+          if (typeAssets.length === 0) return null;
+          const total = typeAssets.reduce((s, c) => s + c.totalValueTWD, 0);
+          const isCollapsed = collapsedCategories.includes(type.id);
+
+          return (
+            <div key={type.id}>
+              {/* Category Header */}
+              <div 
+                onClick={() => toggleCategory(type.id)}
+                className="flex items-center justify-between mb-2 px-2 cursor-pointer group select-none"
+              >
+                 <div className="flex items-center gap-2">
+                    <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: type.color }}></span> 
+                    <h3 className="text-sm font-bold text-gray-500 uppercase tracking-widest group-hover:text-gray-700 transition-colors">
+                      {type.name}
+                    </h3>
+                    {isCollapsed ? <ChevronRight className="w-3 h-3 text-gray-300" /> : <ChevronDown className="w-3 h-3 text-gray-300" />}
+                 </div>
+                 <span className="text-sm font-bold text-gray-900">NT$ {displayMoney(total)}</span>
+              </div>
+              
+              {/* List */}
+              {!isCollapsed && (
+                <div className="bg-white rounded-3xl shadow-sm border border-gray-100 overflow-hidden animate-in slide-in-from-top-1 fade-in duration-200">
+                  {typeAssets.map((asset, idx) => (
+                    <div 
+                      key={asset.id} 
+                      onClick={() => { setSelectedAsset(asset); setIsModalOpen(true); }}
+                      className={`flex items-center justify-between px-5 py-4 hover:bg-gray-50 transition-colors cursor-pointer ${idx !== typeAssets.length - 1 ? 'border-b border-gray-100' : ''}`}
+                    >
+                      <div className="flex flex-col gap-0.5">
+                        <span className="text-base font-bold text-gray-900">{asset.name}</span>
+                        {(asset.quantity || asset.unitPrice) && type.isInvestment && (
+                          <div className="flex items-center gap-1.5 text-[11px] font-bold text-gray-400">
+                             {asset.symbol && <span className="bg-gray-100 text-gray-500 px-1.5 py-0.5 rounded">{asset.symbol}</span>}
+                             {asset.quantity && <span>{asset.quantity} {type.suffix}</span>}
+                             {asset.unitPrice && (
+                               <>
+                                 <span className="text-gray-300">•</span>
+                                 <span>{asset.currency === 'USD' ? '$' : 'NT$'}{asset.unitPrice}</span>
+                               </>
+                             )}
+                          </div>
+                        )}
+                        {!type.isInvestment && asset.name !== (asset.symbol || '') && asset.symbol && (
+                           <span className="text-xs font-bold text-gray-400">{asset.symbol}</span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-3">
+                         <span className={`text-base font-bold tracking-tight ${type.id === 'liability' ? 'text-red-500' : 'text-gray-900'}`}>
+                           {type.id === 'liability' && '-'}{displayMoney(asset.totalValueTWD)}
+                         </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )
+        })}
+      </div>
+
+      {/* --- FAB --- */}
+      <button 
+        onClick={() => { setSelectedAsset(null); setIsModalOpen(true); }}
+        className={`fixed bottom-8 right-6 w-14 h-14 rounded-full shadow-2xl flex items-center justify-center hover:scale-105 active:scale-95 transition-transform z-30 ${theme.text === 'text-black' ? 'text-black' : 'text-white'}`}
+        style={{ backgroundColor: theme.hex }}
+      >
+        <Plus className="w-6 h-6" />
+      </button>
+
+      {/* --- SETTINGS / GOOGLE LOGIN MODAL --- */}
+      {isSettingsOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-6">
+          <div className="absolute inset-0 bg-black/40 backdrop-blur-sm" onClick={() => setIsSettingsOpen(false)}></div>
+          <div className="relative w-full max-w-xs bg-white rounded-3xl p-6 shadow-2xl animate-in fade-in zoom-in-95">
+             <div className="flex justify-between items-center mb-6">
+               <h3 className="text-lg font-black text-gray-900">設定</h3>
+               <button onClick={() => setIsSettingsOpen(false)} className="p-1 rounded-full bg-gray-100">
+                 <X className="w-5 h-5 text-gray-500" />
+               </button>
+             </div>
+
+             {/* Login Section */}
+             <div className="mb-6 pb-6 border-b border-gray-100">
+               <p className="text-xs font-bold text-gray-400 uppercase mb-3">帳戶綁定</p>
+               {user && !user.isAnonymous ? (
+                 <div className="flex items-center gap-3 bg-green-50 p-3 rounded-2xl border border-green-100">
+                    <User className="w-5 h-5 text-green-600" />
+                    <div>
+                      <p className="text-xs font-bold text-green-700">已登入</p>
+                      <p className="text-[10px] text-green-600">{user.email}</p>
+                    </div>
+                 </div>
+               ) : (
+                 <button 
+                   onClick={handleGoogleLogin}
+                   className="w-full flex items-center justify-center gap-2 bg-white border border-gray-200 hover:bg-gray-50 text-gray-700 font-bold py-3 rounded-2xl transition-colors"
+                 >
+                   <LogIn className="w-4 h-4" />
+                   連結 Google 帳號
+                 </button>
+               )}
+               {user && user.isAnonymous && (
+                 <p className="mt-2 text-[10px] text-gray-400 text-center">目前為匿名試用模式，清除快取將遺失資料。</p>
+               )}
+             </div>
+             
+             {/* Theme Section */}
+             <div className="space-y-3">
+               <p className="text-xs font-bold text-gray-400 uppercase mb-1">主題配色</p>
+               {THEMES.map(t => (
+                 <button
+                   key={t.id}
+                   onClick={() => setTheme(t)}
+                   className="w-full flex items-center justify-between p-3 rounded-2xl border transition-all hover:scale-[1.02]"
+                   style={{ 
+                     backgroundColor: theme.id === t.id ? '#F3F4F6' : 'white',
+                     borderColor: theme.id === t.id ? t.hex : '#E5E7EB'
+                   }}
+                 >
+                   <div className="flex items-center gap-3">
+                     <div className="w-6 h-6 rounded-full shadow-sm" style={{ backgroundColor: t.hex }}></div>
+                     <span className="font-bold text-gray-700">{t.name}</span>
+                   </div>
+                   {theme.id === t.id && <Check className="w-5 h-5" style={{ color: t.hex }} />}
+                 </button>
+               ))}
+             </div>
+          </div>
+        </div>
+      )}
+
+      {/* --- ASSET EDITOR --- */}
+      {isModalOpen && (
+        <AssetEditor 
+          isOpen={isModalOpen} 
+          onClose={() => setIsModalOpen(false)} 
+          initialData={selectedAsset}
+          user={user}
+          assets={assets}
+          recordHistory={recordHistory}
+          theme={theme}
+        />
+      )}
+    </div>
+  );
+}
+
+// --- Editor ---
+const AssetEditor = ({ isOpen, onClose, initialData, user, assets, recordHistory, theme }) => {
+  const [step, setStep] = useState(initialData ? 2 : 1);
+  const [typeId, setTypeId] = useState(initialData?.type || 'stock_tw');
+  
+  const [searchCode, setSearchCode] = useState(initialData?.symbol || '');
+  const [name, setName] = useState(initialData?.name || '');
+  const [price, setPrice] = useState(initialData?.unitPrice || '');
+  const [quantity, setQuantity] = useState(initialData?.quantity || '');
+  const [manualAmount, setManualAmount] = useState(initialData?.totalValueTWD || '');
+  
+  const [isSearching, setIsSearching] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+
+  const currentType = ASSET_TYPES.find(t => t.id === typeId);
+  const isUSD = currentType.currency === 'USD'; 
+
+  useEffect(() => {
+    if (initialData) {
+      setStep(2);
+      setTypeId(initialData.type);
+    }
+  }, [initialData]);
+
+  const handleSearch = async () => {
+    if (!searchCode) return;
+    setIsSearching(true);
+    setErrorMsg('');
+    const result = await fetchStockData(searchCode, typeId);
+    if (result.success) {
+      setPrice(result.price);
+      if (!name) setName(result.name || result.symbol);
+    } else {
+      setErrorMsg('找不到代號');
+    }
+    setIsSearching(false);
+  };
+
+  const calculateTotal = () => {
+    if (!currentType.isInvestment) {
+      const val = parseFloat(manualAmount);
+      return isNaN(val) ? 0 : val;
+    }
+    const p = parseFloat(price);
+    const q = parseFloat(quantity);
+    if (isNaN(p) || isNaN(q)) return 0;
+    let val = p * q;
+    if (isUSD) val *= EXCHANGE_RATE_USD_TWD;
+    return Math.round(val);
+  };
+
+  const total = calculateTotal();
+
+  const handlePressSave = async () => {
+    setErrorMsg('');
+    setIsSaving(true);
+    try {
+      if (!user) throw new Error("Auth Error");
+      if (total <= 0) throw new Error("金額須大於 0");
+      
+      const finalName = name || searchCode || 'Asset';
+      const data = {
+        type: typeId,
+        name: finalName,
+        totalValueTWD: total,
+        updatedAt: serverTimestamp()
+      };
+      if (currentType.isInvestment) {
+        data.symbol = searchCode.toUpperCase();
+        data.unitPrice = price;
+        data.quantity = quantity;
+        data.currency = currentType.currency;
+      }
+      const assetsRef = collection(db, 'artifacts', appId, 'users', user.uid, 'assets');
+      let assetId = initialData?.id;
+      if (assetId) {
+        await setDoc(doc(assetsRef, assetId), data, { merge: true });
+      } else {
+        const docRef = await addDoc(assetsRef, { ...data, createdAt: serverTimestamp() });
+        assetId = docRef.id;
+      }
+      let projected = 0;
+      assets.forEach(a => {
+        if (a.id !== assetId) {
+           const val = parseFloat(a.totalValueTWD || 0);
+           projected += (a.type === 'liability' ? -val : val);
+        }
+      });
+      projected += (data.type === 'liability' ? -total : total);
+      await recordHistory(projected);
+
+      setIsSaving(false);
+      onClose();
+    } catch (e) {
+      setErrorMsg(e.message);
+      setIsSaving(false);
+    }
+  };
+
+  if (!isOpen) return null;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center sm:p-4">
+      <div className="absolute inset-0 bg-black/40 backdrop-blur-md" onClick={onClose}></div>
+      <div className="relative w-full sm:max-w-md bg-white sm:rounded-[32px] rounded-t-[32px] shadow-2xl overflow-hidden flex flex-col max-h-[90vh] animate-in slide-in-from-bottom-10">
+        
+        <div className="px-6 py-5 flex justify-between items-center bg-white border-b border-gray-50">
+          <h3 className="text-lg font-black text-gray-900">
+            {step === 1 ? '選擇類別' : `編輯 ${currentType.name}`}
+          </h3>
+          <button onClick={onClose} className="bg-gray-100 p-2 rounded-full text-gray-600 hover:bg-gray-200">
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="p-6 overflow-y-auto">
+          {step === 1 ? (
+             <div className="grid grid-cols-2 gap-3">
+               {ASSET_TYPES.map(t => (
+                 <button
+                   key={t.id}
+                   onClick={() => { setTypeId(t.id); setStep(2); }}
+                   className="flex flex-col items-center justify-center p-6 rounded-[24px] bg-[#F2F2F7] hover:bg-white hover:shadow-lg transition-all gap-3 border border-transparent hover:border-gray-100 group"
+                 >
+                   <t.icon className="w-6 h-6" style={{ color: t.color }} />
+                   <span className="font-bold text-gray-900 text-base">{t.name}</span>
+                 </button>
+               ))}
+             </div>
+          ) : (
+             <div className="space-y-6">
+               {currentType.isInvestment ? (
+                 <>
+                   <div className="bg-gray-50 p-1 rounded-2xl flex gap-2 border border-gray-100">
+                       <input 
+                         className="flex-1 bg-transparent px-4 py-3 font-bold uppercase text-base text-black outline-none placeholder:text-gray-300"
+                         placeholder="代號 (如 2330)"
+                         value={searchCode}
+                         onChange={e => setSearchCode(e.target.value)}
+                       />
+                       <button 
+                         onClick={handleSearch}
+                         disabled={isSearching}
+                         className={`text-white px-5 rounded-xl font-bold text-xs ${theme.text === 'text-black' ? 'text-black' : 'text-white'}`}
+                         style={{ backgroundColor: theme.hex }}
+                       >
+                         {isSearching ? '...' : '搜尋'}
+                       </button>
+                   </div>
+                   <div className="grid grid-cols-2 gap-4">
+                      <div className="space-y-1">
+                        <label className="text-xs font-bold text-gray-400 uppercase tracking-wider ml-1">名稱</label>
+                        <input 
+                          className="w-full bg-gray-50 rounded-2xl px-4 py-3 font-bold text-base text-black outline-none border border-gray-100 focus:border-black focus:bg-white transition-all"
+                          value={name}
+                          onChange={e => setName(e.target.value)}
+                          placeholder="資產名稱"
+                        />
+                      </div>
+                      <div className="space-y-1 relative">
+                        <label className="text-xs font-bold text-gray-400 uppercase tracking-wider ml-1">
+                          單價 ({isUSD ? '美金' : '台幣'})
+                        </label>
+                        <div className="relative">
+                          <span className="absolute left-4 top-3.5 text-gray-400 font-bold z-10 pointer-events-none">
+                             {isUSD ? '$' : 'NT$'}
+                          </span>
+                          <input 
+                            type="number"
+                            className="w-full bg-gray-50 rounded-2xl pl-12 pr-4 py-3 font-bold text-base text-black outline-none border border-gray-100 focus:border-black focus:bg-white transition-all"
+                            value={price}
+                            onChange={e => setPrice(e.target.value)}
+                            placeholder="0"
+                          />
+                        </div>
+                      </div>
+                   </div>
+                   <div className="space-y-1">
+                     <label className="text-xs font-bold text-gray-400 uppercase tracking-wider block text-center">持有數量</label>
+                     <input 
+                       type="number"
+                       className="w-full text-center text-5xl font-black text-black placeholder-gray-200 border-none outline-none bg-transparent"
+                       placeholder="0"
+                       value={quantity}
+                       onChange={e => setQuantity(e.target.value)}
+                     />
+                   </div>
+                 </>
+               ) : (
+                 <>
+                   <div className="space-y-1">
+                      <label className="text-xs font-bold text-gray-400 uppercase tracking-wider ml-1">名稱</label>
+                      <input 
+                        className="w-full bg-gray-50 rounded-2xl px-4 py-3 font-bold text-lg text-black outline-none border border-gray-100 focus:border-black focus:bg-white transition-all"
+                        value={name}
+                        onChange={e => setName(e.target.value)}
+                        placeholder="例如: 薪資帳戶"
+                        autoFocus
+                      />
+                   </div>
+                   <div className="space-y-1">
+                      <label className="text-xs font-bold text-gray-400 uppercase tracking-wider block text-center">總金額 (TWD)</label>
+                      <input 
+                        type="number"
+                        className="w-full text-center text-5xl font-black text-black placeholder-gray-200 border-none outline-none bg-transparent"
+                        placeholder="0"
+                        value={manualAmount}
+                        onChange={e => setManualAmount(e.target.value)}
+                      />
+                   </div>
+                 </>
+               )}
+               {errorMsg && (
+                 <div className="bg-red-50 text-red-600 p-3 rounded-xl font-bold text-center text-xs">
+                   {errorMsg}
+                 </div>
+               )}
+               <div className="pt-4 border-t border-gray-50">
+                 <div className="flex justify-between items-center mb-6 px-2">
+                    <span className="text-xs font-bold text-gray-400 uppercase tracking-widest">預估價值 (TWD)</span>
+                    <span className="text-2xl font-black text-black">NT$ {formatCurrency(total)}</span>
+                 </div>
+                 <button 
+                   onClick={handlePressSave}
+                   disabled={isSaving}
+                   className={`w-full font-bold text-lg py-4 rounded-[20px] shadow-lg hover:scale-[1.01] active:scale-95 transition-all flex items-center justify-center ${theme.text === 'text-black' ? 'text-black' : 'text-white'}`}
+                   style={{ backgroundColor: theme.hex }}
+                 >
+                   {isSaving ? <Loader2 className="animate-spin w-5 h-5" /> : '確認儲存'}
+                 </button>
+               </div>
+             </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
